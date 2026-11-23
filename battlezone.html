@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Battlezone — Vector Arcade</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#000; color:#62ff62; font-family: "Courier New", monospace; }
+  #game { display:block; width:100vw; height:100vh; background:#000; }
+  #hud { position:fixed; inset:0; pointer-events:none; text-shadow:0 0 7px #27ff27; }
+  .top { position:absolute; top:14px; left:0; right:0; display:flex; justify-content:space-between; padding:0 22px; font-size:clamp(13px,2vw,19px); letter-spacing:2px; }
+  #message { position:absolute; left:50%; top:47%; transform:translate(-50%,-50%); text-align:center; white-space:pre-line; font-size:clamp(15px,2.5vw,24px); line-height:1.65; letter-spacing:2px; }
+  #help { position:absolute; bottom:12px; left:16px; font-size:12px; line-height:1.5; opacity:.8; }
+  #fullscreen { position:fixed; right:14px; bottom:12px; pointer-events:auto; background:#001500; color:#62ff62; border:1px solid #39d939; padding:7px 11px; font:12px "Courier New"; cursor:pointer; }
+  #fullscreen:hover { background:#063006; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <div class="top"><div>SCORE <span id="score">00000</span></div><div>HIGH SCORE <span id="high">00000</span></div><div>TANKS <span id="lives">3</span></div></div>
+  <div id="message">BATTLEZONE
+
+PRESS ENTER TO START</div>
+  <div id="help">W / ↑  ACCELERATE &nbsp; S / ↓  REVERSE<br>A / ←  TURN LEFT &nbsp; D / →  TURN RIGHT<br>SPACE  FIRE &nbsp; P  PAUSE &nbsp; ENTER  START / RESTART</div>
+</div>
+<button id="fullscreen">FULL SCREEN</button>
+<script>
+(() => {
+"use strict";
+const canvas = document.getElementById("game"), ctx = canvas.getContext("2d");
+const scoreEl = document.getElementById("score"), highEl = document.getElementById("high"), livesEl = document.getElementById("lives"), messageEl = document.getElementById("message");
+let W=0,H=0,cx=0,cy=0,scale=1,last=0, gameState="title", score=0, high=Number(localStorage.getItem("bzHigh")||0), lives=3;
+highEl.textContent=String(high).padStart(5,"0");
+const keys = Object.create(null);
+const player = {x:0,z:0,angle:0,speed:0};
+let enemies=[], shots=[], enemyShots=[], particles=[], obstacles=[], explosions=[];
+let waveSize=1;
+const rand=(a,b)=>a+Math.random()*(b-a);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function resize(){ const d=Math.min(devicePixelRatio||1,2); W=innerWidth;H=innerHeight;canvas.width=Math.floor(W*d);canvas.height=Math.floor(H*d);ctx.setTransform(d,0,0,d,0,0);cx=W/2;cy=H*.53;scale=Math.min(W/900,H/650); }
+addEventListener("resize",resize); resize();
+function reset(){
+ score=0;lives=3;player.x=0;player.z=0;player.angle=0;player.speed=0;
+ enemies=[];shots=[];enemyShots=[];particles=[];explosions=[];waveSize=1;
+ obstacles=[];
+ for(let i=0;i<18;i++){let a=rand(0,Math.PI*2),r=rand(180,850);obstacles.push({x:Math.sin(a)*r,z:Math.cos(a)*r,type:Math.random()<.55?"block":"pyramid",size:rand(12,25)});}
+ spawnWave(); updateHud(); gameState="playing";messageEl.style.display="none";
+}
+function updateHud(){scoreEl.textContent=String(score).padStart(5,"0");livesEl.textContent=lives;}
+function spawnWave(){for(let i=0;i<waveSize;i++)spawnEnemy();}
+function spawnEnemy(){
+ let a=rand(-Math.PI*.85,Math.PI*.85),r=rand(300,650);
+ enemies.push({x:player.x+Math.sin(a)*r,z:player.z+Math.cos(a)*r,angle:rand(0,Math.PI*2),speed:rand(22,30),fire:rand(2.0,3.8),turn:rand(-.5,.5),type:"scout",alive:true});
+}
+function project(wx,wz,wy=0){
+ // Camera faces along +Z in local coordinates; rotate world into camera space.
+ const dx=wx-player.x,dz=wz-player.z, c=Math.cos(player.angle),s=Math.sin(player.angle);
+ const x=dx*c-dz*s, z=dx*s+dz*c;
+ if(z<5)return null;
+ const focal=Math.min(W,H)*.92;
+ // Camera is above the ground: ground objects sink below the horizon as they approach.
+ const CAMERA_HEIGHT=10;
+ return {x:cx+x*focal/z,y:cy+((CAMERA_HEIGHT-wy)*focal/z),z,sc:focal/z};
+}
+function line(a,b,width=1){if(!a||!b)return;ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();}
+function poly(points,close=true,width=1){if(points.some(p=>!p))return;ctx.lineWidth=width;ctx.beginPath();ctx.moveTo(points[0].x,points[0].y);for(let i=1;i<points.length;i++)ctx.lineTo(points[i].x,points[i].y);if(close)ctx.closePath();ctx.stroke();}
+function worldLine(x1,z1,y1,x2,z2,y2,w=1){line(project(x1,z1,y1),project(x2,z2,y2),w);}
+// Fixed, pre-calculated 360-degree mountain panorama.
+// The seeded generator makes the skyline irregular but identical every time
+// the game runs. Each hill occupies its own angular slice, so vector edges
+// never cross or draw over neighbouring hills.
+const HORIZON_HILLS = (() => {
+ let seed=198012;
+ const random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+ const count=40, step=Math.PI*2/count, hills=[];
+ for(let i=0;i<count;i++){
+   const centre=i*step+(random()-.5)*step*.12;
+   const half=step*(.34+random()*.10);
+   const peak=.045+random()*.105;
+   const peakOffset=(random()-.5)*half*.48;
+   const leftShoulder=.22+random()*.30;
+   const rightShoulder=.18+random()*.34;
+   hills.push({
+     centre,
+     vertices:[
+       [-half,0],
+       [-half*.56,peak*leftShoulder],
+       [peakOffset,peak],
+       [half*.52,peak*rightShoulder],
+       [half,0]
+     ]
+   });
+ }
+ return hills;
+})();
+
+function drawHorizon(){
+ ctx.save();
+ ctx.beginPath();ctx.rect(0,0,W,cy+1);ctx.clip();
+ const focal=Math.min(W,H)*.92, base=cy;
+ const point=(bearing,height)=>{
+   let rel=bearing-player.angle;
+   while(rel>Math.PI)rel-=Math.PI*2;
+   while(rel<-Math.PI)rel+=Math.PI*2;
+   if(rel<=-Math.PI/2||rel>=Math.PI/2)return null;
+   return {x:cx+Math.tan(rel)*focal,y:base-height*focal};
+ };
+ for(const hill of HORIZON_HILLS){
+   const pts=hill.vertices.map(([offset,height])=>point(hill.centre+offset,height));
+   if(pts.some(p=>!p))continue;
+   const [left,leftShoulder,peak,rightShoulder,right]=pts;
+   ctx.strokeStyle="#39e939";ctx.lineWidth=1;
+   // One continuous triangular mountain outline, closed at the horizon.
+   ctx.beginPath();
+   ctx.moveTo(left.x,base);
+   ctx.lineTo(leftShoulder.x,leftShoulder.y);
+   ctx.lineTo(peak.x,peak.y);
+   ctx.lineTo(rightShoulder.x,rightShoulder.y);
+   ctx.lineTo(right.x,base);
+   ctx.stroke();
+
+   // Triangular internal faces. Each facet stays within its mountain.
+   ctx.strokeStyle="#247b24";
+   ctx.beginPath();
+   ctx.moveTo(leftShoulder.x,leftShoulder.y);
+   ctx.lineTo((leftShoulder.x+peak.x)*.5,base);
+   ctx.lineTo(peak.x,peak.y);
+   ctx.moveTo(peak.x,peak.y);
+   ctx.lineTo((peak.x+rightShoulder.x)*.5,base);
+   ctx.lineTo(rightShoulder.x,rightShoulder.y);
+   ctx.stroke();
+ }
+ ctx.strokeStyle="#1d7a1d";ctx.lineWidth=1;
+ ctx.beginPath();ctx.moveTo(0,cy);ctx.lineTo(W,cy);ctx.stroke();
+ ctx.restore();
+}
+function drawObstacle(o){
+ let x=o.x,z=o.z,s=o.size;
+ const p=(dx,dz,y=0)=>project(x+dx,z+dz,y);
+ ctx.strokeStyle="#39d939";
+ if(o.type==="block"){
+   let y=s*.8, a=[p(-s,-s),p(s,-s),p(s,s),p(-s,s)], b=[p(-s,-s,y),p(s,-s,y),p(s,s,y),p(-s,s,y)];
+   poly(a);poly(b);for(let i=0;i<4;i++)line(a[i],b[i]);
+ }else{
+   let base=[p(-s,-s),p(s,-s),p(s,s),p(-s,s)],top=p(0,0,s*1.5);
+   poly(base);for(let q of base)line(q,top);
+ }
+}
+function drawTank(e){
+ const dx=e.x-player.x,dz=e.z-player.z;
+ const dist=Math.hypot(dx,dz);
+ if(dist<12)return;
+
+ const anchor=project(e.x,e.z,0);
+ if(!anchor||anchor.z>1100)return;
+
+ const perspective=anchor.sc;
+ ctx.strokeStyle="#5dff5d";
+ ctx.lineWidth=clamp(perspective*1.05,.65,1.8);
+ ctx.lineJoin="round";
+ ctx.lineCap="round";
+
+
+ // Enemy tank local coordinate system. Negative Z is the front.
+ const ca=Math.cos(e.angle),sa=Math.sin(e.angle);
+ const tankScale=e.type==="scout"?.66:1;
+ const world=(lx,lz,y=0)=>project(
+   e.x+(lx*tankScale)*ca+(lz*tankScale)*sa,
+   e.z-(lx*tankScale)*sa+(lz*tankScale)*ca,
+   y*tankScale
+ );
+ const drawPoly=(pts)=>poly(pts);
+ const drawBox=(x1,x2,z1,z2,bottom,top)=>{
+   const b=[world(x1,z1,bottom),world(x2,z1,bottom),
+            world(x2,z2,bottom),world(x1,z2,bottom)];
+   const t=[world(x1,z1,top),world(x2,z1,top),
+            world(x2,z2,top),world(x1,z2,top)];
+   drawPoly(b);drawPoly(t);
+   for(let i=0;i<4;i++)line(b[i],t[i]);
+   return {b,t};
+ };
+
+ // Two substantial track assemblies, each with an upper and lower run.
+ const tracks=[];
+ for(const side of [-1,1]){
+   const x1=side<0?-13:8;
+   const x2=side<0?-8:13;
+   const tr=drawBox(x1,x2,-17,17,1,7.5);
+   tracks.push({side,x1,x2,tr});
+
+   // Track guards and individual track plates.
+   for(let z=-14;z<=14;z+=4.7){
+     line(world(x1,z,7.7),world(x2,z,7.7));
+     line(world(x1,z,1),world(x2,z,1));
+   }
+
+   // Visible road wheels, positioned along the outside of each track.
+   for(let z=-11;z<=11;z+=5.5){
+     const centre=world(side*13.15,z,4.2);
+     const upper=world(side*13.15,z,6.2);
+     const lower=world(side*13.15,z,2.2);
+     if(centre&&upper&&lower){
+       const radius=Math.max(1,(upper.y-lower.y)*.48);
+       ctx.beginPath();
+       ctx.ellipse(centre.x,centre.y,radius*.85,radius,0,0,Math.PI*2);
+       ctx.stroke();
+       ctx.beginPath();
+       ctx.moveTo(centre.x-radius*.35,centre.y);
+       ctx.lineTo(centre.x+radius*.35,centre.y);
+       ctx.stroke();
+     }
+   }
+ }
+
+ // Main hull: broad, low and slightly tapered at the nose.
+ const hullBottom=[
+   world(-8,-15,7),world(8,-15,7),
+   world(8,14,7),world(-8,14,7)
+ ];
+ const hullTop=[
+   world(-7,-12,12),world(7,-12,12),
+   world(7,11,12),world(-7,11,12)
+ ];
+ drawPoly(hullBottom);
+ drawPoly(hullTop);
+ for(let i=0;i<4;i++)line(hullBottom[i],hullTop[i]);
+
+ // Front glacis plate and rear engine deck details.
+ line(world(-6,-12,12),world(0,-16,9));
+ line(world(0,-16,9),world(6,-12,12));
+ line(world(-6,11,12),world(6,11,12));
+ line(world(-5,8,12),world(5,8,12));
+ for(let i=-2;i<=2;i++){
+   line(world(i*2,8,12.2),world(i*2,11,12.2));
+ }
+
+ // Turret ring and raised turret body.
+ const ring=[];
+ for(let i=0;i<12;i++){
+   const a=i*Math.PI*2/12;
+   ring.push(world(Math.cos(a)*6.2,Math.sin(a)*6.2,13));
+ }
+ drawPoly(ring);
+
+ const turretBottom=[
+   world(-5,-5,13),world(5,-5,13),
+   world(5,5,13),world(-5,5,13)
+ ];
+ const turretTop=[
+   world(-4.3,-4,19),world(4.3,-4,19),
+   world(4.3,4,19),world(-4.3,4,19)
+ ];
+ drawPoly(turretBottom);
+ drawPoly(turretTop);
+ for(let i=0;i<4;i++)line(turretBottom[i],turretTop[i]);
+
+ // Commander's hatch.
+ const hatch=[];
+ for(let i=0;i<10;i++){
+   const a=i*Math.PI*2/10;
+   hatch.push(world(Math.cos(a)*2.1,Math.sin(a)*2.1,19.2));
+ }
+ drawPoly(hatch);
+ line(world(-1.5,0,19.3),world(1.5,0,19.3));
+
+ // Long cannon barrel, with a two-stage muzzle.
+ const barrelStart=world(0,-4,17);
+ const barrelMid=world(0,-19,17);
+ const barrelEnd=world(0,-23,17);
+ line(barrelStart,barrelMid,1.5);
+ line(world(-.8,-4,17),world(-.8,-19,17));
+ line(world(.8,-4,17),world(.8,-19,17));
+ line(world(-1.2,-19,17),world(1.2,-19,17));
+ line(world(-1.2,-23,17),world(1.2,-23,17));
+ line(world(-1.2,-19,17),world(-1.2,-23,17));
+ line(world(1.2,-19,17),world(1.2,-23,17));
+}
+function drawPlayerReticle(){
+ const r=17*scale, arm=7*scale;
+ const target=enemies.some(e=>{
+   const p=project(e.x,e.z,10);
+   return p && Math.abs(p.x-cx)<r*1.25 && Math.abs(p.y-cy)<r*1.25;
+ });
+ ctx.strokeStyle="#48ff48";ctx.lineWidth=1.25;
+ ctx.beginPath();
+ // Top bracket and vertical side strokes.
+ ctx.moveTo(cx-r,cy-r+arm);ctx.lineTo(cx-r,cy-r);ctx.lineTo(cx-r+arm,cy-r);
+ ctx.moveTo(cx+r-arm,cy-r);ctx.lineTo(cx+r,cy-r);ctx.lineTo(cx+r,cy-r+arm);
+ // Bottom corners are angled inward when the sight is over a tank.
+ if(target){
+   ctx.moveTo(cx-r,cy+r-arm);ctx.lineTo(cx-r*.55,cy+r);
+   ctx.moveTo(cx+r,cy+r-arm);ctx.lineTo(cx+r*.55,cy+r);
+ }else{
+   ctx.moveTo(cx-r,cy+r-arm);ctx.lineTo(cx-r,cy+r);ctx.lineTo(cx-r+arm,cy+r);
+   ctx.moveTo(cx+r-arm,cy+r);ctx.lineTo(cx+r,cy+r);ctx.lineTo(cx+r,cy+r-arm);
+ }
+ ctx.stroke();
+}
+function drawRadar(){
+ const r=58*scale,x=W-85*scale,y=H-91*scale;
+ ctx.strokeStyle="#37d937";ctx.lineWidth=1;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.stroke();
+ line({x:x-r,y},{x:x+r,y});line({x,y:y-r},{x,y:y+r});
+ ctx.save();
+ ctx.fillStyle="#c4ffc4";
+ ctx.strokeStyle="#c4ffc4";
+ ctx.shadowColor="#9aff9a";
+ ctx.shadowBlur=7*scale;
+ for(const e of enemies){
+   const dx=e.x-player.x,dz=e.z-player.z,c=Math.cos(player.angle),s=Math.sin(player.angle);
+   const rx=dx*c-dz*s,rz=dx*s+dz*c,px=x+rx/8,pY=y-rz/8;
+   if(Math.hypot(px-x,pY-y)<r){
+     ctx.beginPath();ctx.arc(px,pY,3.2*scale,0,Math.PI*2);ctx.fill();
+     ctx.beginPath();ctx.arc(px,pY,5.2*scale,0,Math.PI*2);ctx.stroke();
+   }
+ }
+ ctx.restore();
+ ctx.font=`${11*scale}px Courier New`;ctx.fillText("RADAR",x-r,y+r+15*scale);
+}
+function makeExplosion(e){
+ for(let i=0;i<11;i++){
+   const sides=3+Math.floor(Math.random()*3);
+   explosions.push({
+     x:e.x,y:rand(5,22),z:e.z,
+     vx:rand(-48,48),vy:rand(15,75),vz:rand(-48,48),
+     size:rand(5,13),rot:rand(0,Math.PI*2),spin:rand(-4,4),
+     sides,life:rand(.55,1.05),maxLife:1.05
+   });
+ }
+}
+function drawExplosions(){
+ for(const p of explosions){
+   const q=project(p.x,p.z,p.y);
+   if(!q)continue;
+   const fade=clamp(p.life/p.maxLife,0,1);
+   const radius=Math.max(1,p.size*q.sc*.75);
+   ctx.save();ctx.globalAlpha=fade;ctx.strokeStyle="#8aff8a";ctx.lineWidth=1.2;
+   ctx.beginPath();
+   for(let i=0;i<p.sides;i++){
+     const ang=p.rot+i*Math.PI*2/p.sides;
+     const x=q.x+Math.cos(ang)*radius,y=q.y+Math.sin(ang)*radius;
+     if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+   }
+   ctx.closePath();ctx.stroke();ctx.restore();
+ }
+}
+function drawScreenCracks(){
+ if(gameState!=="hit")return;
+ const amount=clamp((2.4-hitTimer)/2.4,0,1);
+ ctx.save();
+ ctx.strokeStyle=`rgba(180,255,180,${.55+amount*.35})`;
+ ctx.lineWidth=1.4;
+
+ // Keep the original fracture pattern, but extend each crack to the
+ // nearest screen boundary. All points are fixed for the duration of the hit.
+ const cracks=[
+   [[cx,cy],[cx-24*scale,cy-18*scale],[cx-48*scale,cy-54*scale],[cx-82*scale,cy-70*scale]],
+   [[cx-24*scale,cy-18*scale],[cx-15*scale,cy-52*scale],[cx-28*scale,cy-86*scale]],
+   [[cx,cy],[cx+25*scale,cy-22*scale],[cx+38*scale,cy-61*scale],[cx+70*scale,cy-88*scale]],
+   [[cx+25*scale,cy-22*scale],[cx+58*scale,cy-10*scale],[cx+91*scale,cy+13*scale]],
+   [[cx,cy],[cx+16*scale,cy+29*scale],[cx+10*scale,cy+67*scale],[cx+34*scale,cy+96*scale]],
+   [[cx-24*scale,cy-18*scale],[cx-53*scale,cy+5*scale],[cx-78*scale,cy+39*scale]],
+   [[cx-53*scale,cy+5*scale],[cx-39*scale,cy+42*scale],[cx-51*scale,cy+73*scale]]
+ ];
+
+ // Extend the final segment of each original fracture to the screen edge.
+ function extendToEdge(path){
+   const a=path[path.length-2],b=path[path.length-1];
+   const dx=b[0]-a[0],dy=b[1]-a[1];
+   let t=Infinity;
+   if(dx>0)t=Math.min(t,(W-b[0])/dx);
+   if(dx<0)t=Math.min(t,(0-b[0])/dx);
+   if(dy>0)t=Math.min(t,(H-b[1])/dy);
+   if(dy<0)t=Math.min(t,(0-b[1])/dy);
+   if(Number.isFinite(t)&&t>0){
+     path.push([b[0]+dx*t,b[1]+dy*t]);
+   }
+ }
+ for(const path of cracks){
+   extendToEdge(path);
+   ctx.beginPath();
+   ctx.moveTo(path[0][0],path[0][1]);
+   for(let i=1;i<path.length;i++)ctx.lineTo(path[i][0],path[i][1]);
+   ctx.stroke();
+ }
+ ctx.restore();
+}
+function draw(){
+ ctx.fillStyle="#000";ctx.fillRect(0,0,W,H);
+ // Gentle phosphor glow
+ ctx.save();ctx.shadowColor="#39ff39";ctx.shadowBlur=5*scale;
+ drawHorizon();
+ const visible=obstacles.map(o=>({o,p:project(o.x,o.z)})).filter(v=>v.p).sort((a,b)=>b.p.z-a.p.z);
+ for(const v of visible)drawObstacle(v.o);
+ const ordered=enemies.slice().sort((a,b)=>Math.hypot(b.x-player.x,b.z-player.z)-Math.hypot(a.x-player.x,a.z-player.z));
+ for(const e of ordered)drawTank(e);
+ drawExplosions();drawShots();
+ drawPlayerReticle();drawRadar();
+ ctx.restore();drawScreenCracks();
+}
+function drawShots(){
+ ctx.strokeStyle="#a0ffa0";ctx.lineWidth=2;
+ for(const s of shots){const p=project(s.x,s.z,2);if(p){ctx.beginPath();ctx.arc(p.x,p.y,Math.max(1,3*p.sc),0,Math.PI*2);ctx.stroke();}}
+ ctx.strokeStyle="#ff7777";
+ for(const s of enemyShots){const p=project(s.x,s.z,2);if(p){ctx.beginPath();ctx.arc(p.x,p.y,Math.max(1,3*p.sc),0,Math.PI*2);ctx.stroke();}}
+}
+let fireCooldown=0, invulnerable=0, hitTimer=0;
+// Projectile collision against the square footprint of blocks and pyramids.
+// Segment testing prevents fast-moving shots from tunnelling through obstacles.
+function segmentHitsObstacle(x1,z1,x2,z2,o){
+ const r=o.size+1.8;
+ const minX=o.x-r,maxX=o.x+r,minZ=o.z-r,maxZ=o.z+r;
+ const dx=x2-x1,dz=z2-z1;
+ let tMin=0,tMax=1;
+ const tests=[
+   [-dx,x1-minX],[dx,maxX-x1],
+   [-dz,z1-minZ],[dz,maxZ-z1]
+ ];
+ for(const [p,q] of tests){
+   if(Math.abs(p)<1e-9){if(q<0)return false;}
+   else{
+     const t=q/p;
+     if(p<0){if(t>tMax)return false;if(t>tMin)tMin=t;}
+     else{if(t<tMin)return false;if(t<tMax)tMax=t;}
+   }
+ }
+ return true;
+}
+function projectileHitsObstacle(x1,z1,x2,z2){
+ for(const o of obstacles){
+   if(segmentHitsObstacle(x1,z1,x2,z2,o))return true;
+ }
+ return false;
+}
+
+// Tanks and the player use the same solid obstacle footprints as projectiles.
+// Swept tests stop fast movement from passing through blocks or pyramids.
+function moveTank(entity,dx,dz,radius){
+ const x0=entity.x,z0=entity.z;
+ const blocked=(x1,z1,x2,z2)=>
+   obstacles.some(o=>segmentHitsObstacle(x1,z1,x2,z2,{...o,size:o.size+radius}));
+ const nx=x0+dx,nz=z0+dz;
+ if(!blocked(x0,z0,nx,nz)){
+   entity.x=nx;entity.z=nz;return;
+ }
+ // Try each axis independently so a tank can slide along an obstruction.
+ if(!blocked(x0,z0,nx,z0))entity.x=nx;
+ if(!blocked(entity.x,z0,entity.x,nz))entity.z=nz;
+}
+
+function fire(){
+ if(fireCooldown>0)return;fireCooldown=.32;
+ const a=player.angle;
+ shots.push({x:player.x+Math.sin(a)*8,z:player.z+Math.cos(a)*8,vx:Math.sin(a)*330,vz:Math.cos(a)*330,life:2.5});
+}
+function update(dt){
+ if(gameState==="hit"){
+   hitTimer-=dt;
+   for(const p of explosions){
+     p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;
+     p.vy-=65*dt;p.rot+=p.spin*dt;p.life-=dt;
+   }
+   explosions=explosions.filter(p=>p.life>0);
+   if(hitTimer<=0){
+     if(lives>0)relaunchAfterHit();
+     else finishGame();
+   }
+   return;
+ }
+ if(gameState!=="playing"){
+   for(const p of explosions){p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy-=65*dt;p.rot+=p.spin*dt;p.life-=dt;}
+   explosions=explosions.filter(p=>p.life>0);
+   return;
+ }
+ for(const p of explosions){p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy-=65*dt;p.rot+=p.spin*dt;p.life-=dt;}
+ explosions=explosions.filter(p=>p.life>0);
+ fireCooldown=Math.max(0,fireCooldown-dt);invulnerable=Math.max(0,invulnerable-dt);
+ const turn=(keys.ArrowLeft||keys.a?-1:0)+(keys.ArrowRight||keys.d?1:0);
+ player.angle+=turn*0.82*dt;
+ const accel=(keys.ArrowUp||keys.w?1:0)-(keys.ArrowDown||keys.s?1:0);
+ player.speed=clamp(player.speed+accel*95*dt,-65,125);
+ player.speed*=Math.pow(.90,dt*10);
+ const playerMoveX=Math.sin(player.angle)*player.speed*dt;
+ const playerMoveZ=Math.cos(player.angle)*player.speed*dt;
+ moveTank(player,playerMoveX,playerMoveZ,13);
+ if(keys[" "]||keys.Space)fire();
+ for(const e of enemies){
+   const dx=player.x-e.x,dz=player.z-e.z,dist=Math.hypot(dx,dz);
+   const desired=Math.atan2(dx,dz);
+   let diff=Math.atan2(Math.sin(desired-e.angle),Math.cos(desired-e.angle));
+   e.angle+=clamp(diff,-1.15*dt,1.15*dt);
+   if(dist>125){
+     const enemyMoveX=Math.sin(e.angle)*e.speed*dt;
+     const enemyMoveZ=Math.cos(e.angle)*e.speed*dt;
+     moveTank(e,enemyMoveX,enemyMoveZ,e.type==="scout"?14:20);
+   }
+   e.fire-=dt;
+   if(e.fire<=0&&dist<650){e.fire=rand(2.1,4.5);const aim=Math.atan2(player.x-e.x,player.z-e.z);enemyShots.push({x:e.x,z:e.z,vx:Math.sin(aim)*190,vz:Math.cos(aim)*190,life:3});}
+   if(dist<24&&invulnerable<=0){hitPlayer();}
+ }
+ for(const s of shots){
+   const oldX=s.x,oldZ=s.z;
+   s.x+=s.vx*dt;s.z+=s.vz*dt;s.life-=dt;
+   // A solid obstacle absorbs the shot before it can hit anything behind it.
+   if(projectileHitsObstacle(oldX,oldZ,s.x,s.z)){s.life=0;continue;}
+   for(const e of enemies){
+     if(Math.hypot(e.x-s.x,e.z-s.z)<22){
+       e.dead=true;makeExplosion(e);s.life=0;score+=100;updateHud();break;
+     }
+   }
+ }
+ shots=shots.filter(s=>s.life>0);
+ for(const s of enemyShots){
+   const oldX=s.x,oldZ=s.z;
+   s.x+=s.vx*dt;s.z+=s.vz*dt;s.life-=dt;
+   // Enemy fire is blocked by the same scenery.
+   if(projectileHitsObstacle(oldX,oldZ,s.x,s.z)){s.life=0;continue;}
+   if(Math.hypot(s.x-player.x,s.z-player.z)<15&&invulnerable<=0){
+     s.life=0;hitPlayer();
+   }
+ }
+ enemyShots=enemyShots.filter(s=>s.life>0);enemies=enemies.filter(e=>!e.dead);
+ if(enemies.length===0){waveSize++;spawnWave();}
+}
+function finishGame(){
+ gameState="over";
+ messageEl.textContent="GAME OVER\n\nSCORE "+String(score).padStart(5,"0")+"\n\nPRESS ENTER TO RESTART";
+ messageEl.style.display="block";
+ if(score>high){high=score;localStorage.setItem("bzHigh",high);highEl.textContent=String(high).padStart(5,"0");}
+}
+function relaunchAfterHit(){
+ player.x=0;player.z=0;player.angle=0;player.speed=0;
+ enemies=[];shots=[];enemyShots=[];obstacles=[];
+ for(let i=0;i<18;i++){
+   let a=rand(0,Math.PI*2),r=rand(180,850);
+   obstacles.push({x:Math.sin(a)*r,z:Math.cos(a)*r,type:Math.random()<.55?"block":"pyramid",size:rand(12,25)});
+ }
+ spawnWave();invulnerable=2.2;gameState="playing";messageEl.style.display="none";
+}
+function hitPlayer(){
+ if(gameState!=="playing"||invulnerable>0)return;
+ lives--;updateHud();player.speed=0;enemyShots=[];shots=[];
+ gameState="hit";hitTimer=2.4;for(const k in keys)keys[k]=false;
+ if(lives<=0){
+   // Keep the cracked-screen pause before showing GAME OVER.
+   return;
+ }
+}
+function loop(t){const dt=Math.min((t-last)/1000||0,.04);last=t;update(dt);draw();requestAnimationFrame(loop);}
+requestAnimationFrame(loop);
+addEventListener("keydown",e=>{
+ const k=e.key.length===1?e.key.toLowerCase():e.key;
+ if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key))e.preventDefault();
+ keys[k]=true;
+ if(e.key==="Enter"&&(gameState==="title"||gameState==="over"))reset();
+ if(k==="p"&&gameState==="playing"){gameState="paused";messageEl.textContent="PAUSED\n\nPRESS P TO RESUME";messageEl.style.display="block";}
+ else if(k==="p"&&gameState==="paused"){gameState="playing";messageEl.style.display="none";}
+});
+addEventListener("keyup",e=>{const k=e.key.length===1?e.key.toLowerCase():e.key;keys[k]=false;});
+document.getElementById("fullscreen").addEventListener("click",()=>{if(!document.fullscreenElement)document.documentElement.requestFullscreen?.();else document.exitFullscreen?.();});
+})();
+</script>
+</body>
+</html>
